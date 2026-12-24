@@ -9,8 +9,6 @@ cd go-basic
 go test -v ./...
 ```
 
-测试结束后会打印本阶段得分。
-
 ## 题目与文件
 
 每题一组实现和测试，包名统一为 `gobasic`。
@@ -27,4 +25,3 @@ go test -v ./...
 | 8. Two Sum（两数之和） | `two_sum.go` | `two_sum_test.go` |
 
 
-计分汇总在 `score_test.go`，新增题目时在对应测试里调用 `recordResult`。

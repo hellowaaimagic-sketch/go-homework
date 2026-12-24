@@ -17,16 +17,6 @@
 
 - Go 1.20
 
-## 运行测试
-
-进入对应阶段目录后执行：
-
-```bash
-cd go-basic
-go test -v ./...
-```
-
-推送到 GitHub 后，`.github/workflows/grading.yml` 会扫描各个 `go.mod` 并运行测试。任一模块失败，流水线记为失败。
 
 ## Go 基础
 
