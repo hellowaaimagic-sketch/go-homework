@@ -2,11 +2,7 @@
 //   - 考察点 ：通道的基本使用、协程间通信。
 package main
 
-import (
-	"fmt"
-	"io"
-	"os"
-)
+import "fmt"
 
 func produce(ch chan<- int, count int) {
 	defer close(ch)
@@ -15,9 +11,9 @@ func produce(ch chan<- int, count int) {
 	}
 }
 
-func consume(ch <-chan int, w io.Writer) {
+func consume(ch <-chan int) {
 	for v := range ch {
-		fmt.Fprintln(w, v)
+		fmt.Println(v)
 	}
 }
 
@@ -25,5 +21,5 @@ func main() {
 	ch := make(chan int)
 
 	go produce(ch, 10)
-	consume(ch, os.Stdout)
+	consume(ch)
 }

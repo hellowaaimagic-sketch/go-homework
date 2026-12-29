@@ -4,21 +4,23 @@ package main
 
 import (
 	"fmt"
-	"io"
-	"os"
 	"sync"
 )
 
-func printOdd(w io.Writer) {
+func oddNumbers() []int {
+	var nums []int
 	for i := 1; i <= 10; i += 2 {
-		fmt.Fprintln(w, "odd =>", i)
+		nums = append(nums, i)
 	}
+	return nums
 }
 
-func printEven(w io.Writer) {
+func evenNumbers() []int {
+	var nums []int
 	for i := 2; i <= 10; i += 2 {
-		fmt.Fprintln(w, "even =>", i)
+		nums = append(nums, i)
 	}
+	return nums
 }
 
 func main() {
@@ -28,14 +30,18 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		printOdd(os.Stdout)
+		for _, n := range oddNumbers() {
+			fmt.Println("odd =>", n)
+		}
 	}()
 
 	// 打印从2～10的偶数
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		printEven(os.Stdout)
+		for _, n := range evenNumbers() {
+			fmt.Println("even =>", n)
+		}
 	}()
 
 	wg.Wait()

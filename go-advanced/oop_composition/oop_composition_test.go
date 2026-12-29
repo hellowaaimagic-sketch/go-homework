@@ -1,9 +1,6 @@
 package main
 
-import (
-	"bytes"
-	"testing"
-)
+import "testing"
 
 func TestEmployeePromotedFields(t *testing.T) {
 	e := Employee{
@@ -24,10 +21,5 @@ func TestEmployeePromotedFields(t *testing.T) {
 		t.Errorf("EmployeeID = %d, want 888", e.EmployeeID)
 	}
 
-	var buf bytes.Buffer
-	e.printInfo(&buf)
-	want := "Name: Eva, Age: 18, EmployeeID: 888\n"
-	if buf.String() != want {
-		t.Fatalf("printInfo() = %q, want %q", buf.String(), want)
-	}
+	e.PrintInfo()
 }

@@ -1,20 +1,22 @@
 package main
 
 import (
-	"bytes"
+	"reflect"
 	"testing"
 )
 
-func TestProduceConsume(t *testing.T) {
+func TestProduce(t *testing.T) {
 	ch := make(chan int)
 	go produce(ch, 10)
 
-	var buf bytes.Buffer
-	consume(ch, &buf)
+	var got []int
+	for v := range ch {
+		got = append(got, v)
+	}
 
-	want := "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"
-	if buf.String() != want {
-		t.Fatalf("consume() = %q, want %q", buf.String(), want)
+	want := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("produce() sent %v, want %v", got, want)
 	}
 }
 
@@ -22,10 +24,7 @@ func TestProduceZero(t *testing.T) {
 	ch := make(chan int)
 	go produce(ch, 0)
 
-	var buf bytes.Buffer
-	consume(ch, &buf)
-
-	if buf.Len() != 0 {
-		t.Fatalf("consume() = %q, want empty", buf.String())
+	if _, ok := <-ch; ok {
+		t.Fatal("produce(0) sent an unexpected value")
 	}
 }

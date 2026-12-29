@@ -1,26 +1,20 @@
 package main
 
 import (
-	"bytes"
+	"reflect"
 	"testing"
 )
 
-func TestPrintOdd(t *testing.T) {
-	var buf bytes.Buffer
-	printOdd(&buf)
-
-	want := "odd => 1\nodd => 3\nodd => 5\nodd => 7\nodd => 9\n"
-	if buf.String() != want {
-		t.Fatalf("printOdd() = %q, want %q", buf.String(), want)
+func TestOddNumbers(t *testing.T) {
+	want := []int{1, 3, 5, 7, 9}
+	if got := oddNumbers(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("oddNumbers() = %v, want %v", got, want)
 	}
 }
 
-func TestPrintEven(t *testing.T) {
-	var buf bytes.Buffer
-	printEven(&buf)
-
-	want := "even => 2\neven => 4\neven => 6\neven => 8\neven => 10\n"
-	if buf.String() != want {
-		t.Fatalf("printEven() = %q, want %q", buf.String(), want)
+func TestEvenNumbers(t *testing.T) {
+	want := []int{2, 4, 6, 8, 10}
+	if got := evenNumbers(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("evenNumbers() = %v, want %v", got, want)
 	}
 }

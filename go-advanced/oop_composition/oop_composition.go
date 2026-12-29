@@ -2,11 +2,7 @@
 //   - 考察点 ：组合的使用、方法接收者。
 package main
 
-import (
-	"fmt"
-	"io"
-	"os"
-)
+import "fmt"
 
 type Person struct {
 	Name string
@@ -19,9 +15,5 @@ type Employee struct {
 }
 
 func (e Employee) PrintInfo() {
-	e.printInfo(os.Stdout)
-}
-
-func (e Employee) printInfo(w io.Writer) {
-	fmt.Fprintf(w, "Name: %s, Age: %d, EmployeeID: %d\n", e.Name, e.Age, e.EmployeeID)
+	fmt.Printf("Name: %s, Age: %d, EmployeeID: %d\n", e.Name, e.Age, e.EmployeeID)
 }

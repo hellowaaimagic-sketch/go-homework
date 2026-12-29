@@ -4,8 +4,6 @@ package main
 
 import (
 	"fmt"
-	"io"
-	"os"
 	"sync"
 )
 
@@ -22,9 +20,9 @@ func producer(bufferSize, count int) <-chan int {
 	return ch
 }
 
-func consumer(ch <-chan int, name string, w io.Writer) {
+func consumer(ch <-chan int, name string) {
 	for v := range ch {
-		fmt.Fprintln(w, name, "=>", v)
+		fmt.Println(name, "=>", v)
 	}
 }
 
@@ -35,7 +33,7 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		consumer(ch, "A", os.Stdout)
+		consumer(ch, "A")
 	}()
 	wg.Wait()
 }
