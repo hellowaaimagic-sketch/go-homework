@@ -11,3 +11,9 @@
 coverage.out
 
 .DS_Store
+
+# 本地环境配置（可能含数据库密码）
+.env
+
+# vscode
+.vscode/
