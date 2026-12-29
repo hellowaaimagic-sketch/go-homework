@@ -17,6 +17,16 @@
 
 - Go 1.20
 
+## 漏洞扫描
+
+根目录不包含 Go 代码，也不是 Go module；`govulncheck ./...` 在根目录会因匹配不到包而报错。请按子 module 逐个扫描：
+
+```bash
+find . -name go.mod -not -path './.git/*' -print0 |
+  while IFS= read -r -d '' mod; do
+    (cd "$(dirname "$mod")" && govulncheck ./...) || exit 1
+  done
+```
 
 ## Go 基础
 
