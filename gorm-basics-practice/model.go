@@ -19,6 +19,9 @@ var (
 	ErrCommentNotFound = errors.New("comment not found")
 	ErrNoPosts         = errors.New("no posts")
 	ErrInvalidPage     = errors.New("invalid page")
+	ErrInvalidPostEdit = errors.New("invalid post edit")
+	ErrVersionConflict = errors.New("post version conflict")
+	ErrInvalidTagName  = errors.New("invalid tag name")
 )
 
 // commentPostIDKey 与 postUserIDKey 保存本次删除影响到的父记录及行数，供 AfterDelete 原子回写。
@@ -44,10 +47,14 @@ type Post struct {
 	UserID        uint   `gorm:"not null;index"`
 	CommentStatus string `gorm:"default:无评论;not null"`
 	CommentCount  int    `gorm:"not null;default:0"`
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
-	DeletedAt     gorm.DeletedAt `gorm:"index"`
-	Comments      []Comment      `gorm:"foreignKey:PostID;constraint:OnUpdate:CASCADE,OnDelete:RESTRICT"`
+	Published     bool   `gorm:"not null;default:0"`
+	// GORM 没有内置 gorm:"version" 乐观锁；版本比对与递增由 UpdatePostFields 显式完成。
+	Version   int `gorm:"not null;default:0"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	DeletedAt gorm.DeletedAt `gorm:"index"`
+	Comments  []Comment      `gorm:"foreignKey:PostID;constraint:OnUpdate:CASCADE,OnDelete:RESTRICT"`
+	Tags      []Tag          `gorm:"many2many:post_tags;constraint:OnUpdate:CASCADE,OnDelete:CASCADE"`
 }
 
 type Comment struct {
@@ -57,6 +64,15 @@ type Comment struct {
 	CreatedAt time.Time
 	UpdatedAt time.Time
 	DeletedAt gorm.DeletedAt `gorm:"index"`
+}
+
+// Tag 与 Post 是多对多关系，通过 post_tags 中间表关联；name 唯一用于后台按名复用标签。
+type Tag struct {
+	ID        uint      `gorm:"primaryKey"`
+	Name      string    `gorm:"size:32;not null;uniqueIndex"`
+	CreatedAt time.Time `gorm:"autoCreateTime"`
+	UpdatedAt time.Time `gorm:"autoUpdateTime"`
+	Posts     []Post    `gorm:"many2many:post_tags"`
 }
 
 // AfterCreate 用表达式自增作者文章数，避免读改写丢掉并发增量；没有匹配作者时返回错误回滚文章创建。

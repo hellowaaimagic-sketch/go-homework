@@ -3,8 +3,12 @@ package blog
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
+	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -13,19 +17,50 @@ const (
 	maxCommentsPerPost = 100
 )
 
+// PostFilter 描述公开文章列表的搜索、时间范围、标签与分页条件。
+type PostFilter struct {
+	Keyword string
+	From    *time.Time
+	To      *time.Time
+	Tag     string
+	Page    Page
+}
+
+// MonthlyStat 是按月聚合的文章与评论统计结果，映射到自定义结构体（用 Scan 而非 Find）。
+type MonthlyStat struct {
+	Month        string `gorm:"column:month"`
+	PostCount    int64  `gorm:"column:post_count"`
+	CommentCount int64  `gorm:"column:comment_count"`
+}
+
 // postStore 是 service 层依赖的存储抽象，By 方法均接收 context 以便超时与取消。
 type postStore interface {
 	WithTx(ctx context.Context, fn func(postStore) error) error
 	FindUser(ctx context.Context, id uint) (User, error)
 	FindPost(ctx context.Context, id uint) (Post, error)
+	FindPostUnscoped(ctx context.Context, id uint) (Post, error)
 	FindComment(ctx context.Context, id uint) (Comment, error)
 	CreatePost(ctx context.Context, post *Post) error
+	CreatePostWithTags(ctx context.Context, post *Post) error
+	SavePost(ctx context.Context, post *Post) (int64, error)
+	UpdatePostFields(ctx context.Context, postID uint, expectedVersion int, fields map[string]any, columns []string) (int64, error)
 	DeletePost(ctx context.Context, post *Post) error
+	RestorePost(ctx context.Context, post *Post) error
 	CreateComment(ctx context.Context, comment *Comment) error
 	DeleteComment(ctx context.Context, comment *Comment) error
 	ListPostsByUser(ctx context.Context, userID uint, limit, offset int) ([]Post, error)
+	SearchPosts(ctx context.Context, filter PostFilter, paginate bool) ([]Post, int64, error)
+	ListDeletedPosts(ctx context.Context, userID uint, limit, offset int) ([]Post, error)
 	LoadComments(ctx context.Context, posts []Post, limitPerPost int) error
 	TopPost(ctx context.Context) (Post, error)
+	MonthlyStats(ctx context.Context, year int) ([]MonthlyStat, error)
+	FirstOrCreateTag(ctx context.Context, name string) (Tag, error)
+	ReplacePostTags(ctx context.Context, post *Post, tags []Tag) error
+	AppendPostTags(ctx context.Context, post *Post, tags []Tag) error
+	DeletePostTags(ctx context.Context, post *Post, tags []Tag) error
+	ClearPostTags(ctx context.Context, post *Post) error
+	CountPostTags(ctx context.Context, post *Post) (int64, error)
+	FindPostTags(ctx context.Context, post *Post) ([]Tag, error)
 }
 
 type repository struct {
@@ -55,7 +90,19 @@ func (r *repository) FindUser(ctx context.Context, id uint) (User, error) {
 
 func (r *repository) FindPost(ctx context.Context, id uint) (Post, error) {
 	var post Post
-	if err := r.db.WithContext(ctx).First(&post, id).Error; err != nil {
+	if err := r.db.WithContext(ctx).Preload(clause.Associations).First(&post, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return Post{}, ErrPostNotFound
+		}
+		return Post{}, err
+	}
+	return post, nil
+}
+
+// FindPostUnscoped 供回收站读取已软删除的文章，普通查询会自动过滤 deleted_at。
+func (r *repository) FindPostUnscoped(ctx context.Context, id uint) (Post, error) {
+	var post Post
+	if err := r.db.WithContext(ctx).Unscoped().First(&post, id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return Post{}, ErrPostNotFound
 		}
@@ -76,11 +123,57 @@ func (r *repository) FindComment(ctx context.Context, id uint) (Comment, error) 
 }
 
 func (r *repository) CreatePost(ctx context.Context, post *Post) error {
-	return r.db.WithContext(ctx).Create(post).Error
+	return r.db.WithContext(ctx).Omit("Comments", "Tags").Create(post).Error
+}
+
+// CreatePostWithTags 用 FullSaveAssociations 在一次 Create 中保存文章及其标签；
+// 已有主键的标签由 GORM 走 upsert，避免重新插入触发 uniqueIndex 冲突。
+func (r *repository) CreatePostWithTags(ctx context.Context, post *Post) error {
+	return r.db.WithContext(ctx).
+		Session(&gorm.Session{FullSaveAssociations: true}).
+		Omit("Comments").Create(post).Error
+}
+
+// SavePost 全量保存编辑后的文章（含零值字段），用 version 作乐观锁守卫。
+// 调用方需先把 post.Version 递增到目标版本，RowsAffected 为 0 表示版本冲突。
+func (r *repository) SavePost(ctx context.Context, post *Post) (int64, error) {
+	result := r.db.WithContext(ctx).Model(post).
+		Where("version = ?", post.Version-1).
+		Omit("Comments", "Tags").Save(post)
+	return result.RowsAffected, result.Error
+}
+
+// UpdatePostFields 用显式 WHERE version = ? 与 version + 1 实现乐观锁。
+// GORM 没有内置 gorm:"version" 标签的自动版本控制，因此这里不依赖隐式行为。
+func (r *repository) UpdatePostFields(ctx context.Context, postID uint, expectedVersion int, fields map[string]any, columns []string) (int64, error) {
+	updates := make(map[string]any, len(fields)+1)
+	for k, v := range fields {
+		updates[k] = v
+	}
+	updates["version"] = gorm.Expr("version + ?", 1)
+	if len(columns) > 0 {
+		columns = append(append([]string(nil), columns...), "version")
+	}
+	db := r.db.WithContext(ctx).Model(&Post{}).
+		Where("id = ? AND version = ?", postID, expectedVersion)
+	if len(columns) > 0 {
+		db = db.Select(columns)
+	}
+	result := db.Updates(updates)
+	return result.RowsAffected, result.Error
 }
 
 func (r *repository) DeletePost(ctx context.Context, post *Post) error {
 	return r.db.WithContext(ctx).Delete(post).Error
+}
+
+// RestorePost 清除 deleted_at 并补回作者的文章计数，与删除钩子对称。
+func (r *repository) RestorePost(ctx context.Context, post *Post) error {
+	if err := r.db.WithContext(ctx).Unscoped().Model(post).Update("deleted_at", nil).Error; err != nil {
+		return err
+	}
+	return r.db.WithContext(ctx).Model(&User{}).Where("id = ?", post.UserID).
+		UpdateColumn("post_count", gorm.Expr("post_count + ?", 1)).Error
 }
 
 func (r *repository) CreateComment(ctx context.Context, comment *Comment) error {
@@ -101,7 +194,48 @@ func (r *repository) ListPostsByUser(ctx context.Context, userID uint, limit, of
 		Where("user_id = ?", userID).
 		Order("posts.id DESC").
 		Limit(limit).Offset(offset).
+		Preload("Tags", orderTagsByName).
 		Find(&posts).Error
+	return posts, err
+}
+
+// searchScopes 把公开文章过滤条件抽成可复用的 Scope；Count 与 Find 分别构造查询，避免分页条件污染总数。
+func searchScopes(filter PostFilter) []func(*gorm.DB) *gorm.DB {
+	return []func(*gorm.DB) *gorm.DB{
+		scopePublished,
+		scopeKeyword(filter.Keyword),
+		scopeWrittenBetween(filter.From, filter.To),
+		scopeTag(filter.Tag),
+	}
+}
+
+func (r *repository) SearchPosts(ctx context.Context, filter PostFilter, paginate bool) ([]Post, int64, error) {
+	page, err := filter.Page.normalize()
+	if err != nil {
+		return nil, 0, err
+	}
+	var total int64
+	if err := r.db.WithContext(ctx).Model(&Post{}).
+		Scopes(searchScopes(filter)...).Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	q := r.db.WithContext(ctx).Model(&Post{}).Scopes(searchScopes(filter)...)
+	if paginate {
+		q = q.Scopes(scopePage(page))
+	}
+	var posts []Post
+	if err := q.Preload("Tags", orderTagsByName).
+		Order("posts.id DESC").Find(&posts).Error; err != nil {
+		return nil, 0, err
+	}
+	return posts, total, nil
+}
+
+func (r *repository) ListDeletedPosts(ctx context.Context, userID uint, limit, offset int) ([]Post, error) {
+	var posts []Post
+	err := r.db.WithContext(ctx).Unscoped().Model(&Post{}).
+		Where("deleted_at IS NOT NULL AND user_id = ?", userID).
+		Order("deleted_at DESC").Limit(limit).Offset(offset).Find(&posts).Error
 	return posts, err
 }
 
@@ -153,4 +287,107 @@ func (r *repository) TopPost(ctx context.Context) (Post, error) {
 		return Post{}, ErrNoPosts
 	}
 	return post, nil
+}
+
+// MonthlyStats 按 LEFT JOIN + GROUP BY 聚合指定年份已发布文章的月度发文与评论数。
+func (r *repository) MonthlyStats(ctx context.Context, year int) ([]MonthlyStat, error) {
+	var rows []MonthlyStat
+	err := r.db.WithContext(ctx).Table("posts").
+		Select(`strftime('%Y-%m', posts.created_at) AS month,
+			COUNT(DISTINCT posts.id) AS post_count,
+			COUNT(comments.id) AS comment_count`).
+		Joins("LEFT JOIN comments ON comments.post_id = posts.id AND comments.deleted_at IS NULL").
+		Where("posts.deleted_at IS NULL AND posts.published = ? AND strftime('%Y', posts.created_at) = ?",
+			true, fmt.Sprintf("%04d", year)).
+		Group("month").Order("month ASC").Scan(&rows).Error
+	return rows, err
+}
+
+func (r *repository) FirstOrCreateTag(ctx context.Context, name string) (Tag, error) {
+	// 用结构体条件，FirstOrCreate 新建时才会把 name 填入 tag 再插入。
+	tag := Tag{Name: name}
+	err := r.db.WithContext(ctx).Where(&Tag{Name: name}).FirstOrCreate(&tag).Error
+	return tag, err
+}
+
+func (r *repository) ReplacePostTags(ctx context.Context, post *Post, tags []Tag) error {
+	return r.db.WithContext(ctx).Model(post).Association("Tags").Replace(tags)
+}
+
+func (r *repository) AppendPostTags(ctx context.Context, post *Post, tags []Tag) error {
+	return r.db.WithContext(ctx).Model(post).Association("Tags").Append(tags)
+}
+
+func (r *repository) DeletePostTags(ctx context.Context, post *Post, tags []Tag) error {
+	return r.db.WithContext(ctx).Model(post).Association("Tags").Delete(tags)
+}
+
+func (r *repository) ClearPostTags(ctx context.Context, post *Post) error {
+	return r.db.WithContext(ctx).Model(post).Association("Tags").Clear()
+}
+
+func (r *repository) CountPostTags(ctx context.Context, post *Post) (int64, error) {
+	return r.db.WithContext(ctx).Model(post).Association("Tags").Count(), nil
+}
+
+func (r *repository) FindPostTags(ctx context.Context, post *Post) ([]Tag, error) {
+	var tags []Tag
+	err := r.db.WithContext(ctx).Model(post).Association("Tags").Find(&tags)
+	return tags, err
+}
+
+func scopePublished(db *gorm.DB) *gorm.DB {
+	return db.Where("posts.published = ?", true)
+}
+
+// scopeKeyword 用 LIKE 搜索标题或正文，先转义 LIKE 通配符，避免用户输入被当成匹配模式。
+func scopeKeyword(keyword string) func(*gorm.DB) *gorm.DB {
+	return func(db *gorm.DB) *gorm.DB {
+		kw := strings.TrimSpace(keyword)
+		if kw == "" {
+			return db
+		}
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(kw)
+		pattern := "%" + escaped + "%"
+		return db.Where(`(posts.title LIKE ? ESCAPE '\' OR posts.content LIKE ? ESCAPE '\')`, pattern, pattern)
+	}
+}
+
+// scopeWrittenBetween 按发布时间区间筛选；两端同时提供时使用 BETWEEN。
+func scopeWrittenBetween(from, to *time.Time) func(*gorm.DB) *gorm.DB {
+	return func(db *gorm.DB) *gorm.DB {
+		if from != nil && to != nil {
+			return db.Where("posts.created_at BETWEEN ? AND ?", *from, *to)
+		}
+		if from != nil {
+			return db.Where("posts.created_at >= ?", *from)
+		}
+		if to != nil {
+			return db.Where("posts.created_at <= ?", *to)
+		}
+		return db
+	}
+}
+
+// scopeTag 用 EXISTS 按标签名筛选，避免 JOIN 造成文章重复。
+func scopeTag(name string) func(*gorm.DB) *gorm.DB {
+	return func(db *gorm.DB) *gorm.DB {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return db
+		}
+		return db.Where(`EXISTS (
+			SELECT 1 FROM post_tags pt JOIN tags t ON t.id = pt.tag_id
+			WHERE pt.post_id = posts.id AND t.name = ?)`, name)
+	}
+}
+
+func scopePage(page Page) func(*gorm.DB) *gorm.DB {
+	return func(db *gorm.DB) *gorm.DB {
+		return db.Limit(page.Limit).Offset(page.Offset)
+	}
+}
+
+func orderTagsByName(db *gorm.DB) *gorm.DB {
+	return db.Order("name ASC")
 }

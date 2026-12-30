@@ -1,6 +1,6 @@
 # GORM 博客
 
-本目录是 GORM 阶段作业，独立 Go module：`gorm-basics-practice`。题目都围绕同一套博客模型，所以实现放在同一个包里，不按题目拆子目录；工程化改造按文件与类型分层：`model.go`（模型与钩子）、`migrate.go` + `migrations/`（版本化迁移与连接）、`repository.go`（存储访问）、`service.go`（业务事务与分页）、`query.go`（题目要求的兼容入口）。
+本目录是 GORM 阶段作业，独立 Go module：`gorm-basics-practice`。题目都围绕同一套博客模型，所以实现放在同一个包里，不按题目拆子目录；工程化改造按文件与类型分层：`model.go`（模型与钩子）、`migrate.go` + `migrations/`（版本化迁移与连接）、`repository.go`（存储访问与查询 Scope）、`service.go`（业务事务与分页）、`query.go`（题目要求的兼容入口），`features_test.go` 覆盖博客扩展功能。
 
 ## 运行测试
 
@@ -44,6 +44,22 @@ go test -race -v ./...
 - `(*Comment).AfterCreate`：原子递增文章的 `CommentCount`。历史契约要求直接 `db.Create(&Comment{})` 时不改 `CommentStatus`，因此业务写入口 `BlogService.CreateComment` 会在同一事务内同步状态；业务读取结果也按 `CommentCount` 推导状态。
 - `(*Comment).BeforeDelete` / `AfterDelete`：按实际删除条件解析待删评论所属文章及条数（覆盖只带主键、`Delete(&Comment{}, id)` 与批量条件删除），在一条 UPDATE 中原子递减 `CommentCount` 并推导 `CommentStatus`，数量为 0 时标成「无评论」。
 
+### 博客扩展功能
+
+在不改变题目契约的前提下，按个人博客的真实需求补齐了以下能力，对应教案中的知识点：
+
+| 博客功能 | 实现 | 对应知识点 |
+|---|---|---|
+| 文章局部编辑、发布/撤回 | `service.go` 的 `EditPost`、`PublishPost`；`repository.go` 的 `UpdatePostFields` | `Updates`、`Select`、Scopes、显式乐观锁 |
+| 编辑页全量替换（允许清空正文） | `ReplacePostContent`、`SavePost` | `Save` 更新含零值、`Omit` 保护关联 |
+| 前台文章列表 | `ListPublicPosts`、`SearchPosts`、`scopeKeyword` / `scopeWrittenBetween` / `scopeTag` / `scopePage` | `LIKE`、`BETWEEN`、`Scopes`、自定义预加载、分页 |
+| 文章标签 | `Tag` 与 `Post` 多对多、`migrations/002_tags.sql`、`CreatePostWithTags`、`SetPostTags` 等 | Many to Many、`uniqueIndex`、`FullSaveAssociations`、Association API（Replace/Append/Delete/Clear/Count/Find） |
+| 后台并发编辑保护 | `Post.Version` + `WHERE version = ?` + `version + 1`，冲突返回 `ErrVersionConflict` | 乐观锁、`RowsAffected` 冲突检测 |
+| 回收站 | `ListDeletedPosts`、`RestorePost` | `Unscoped()` 查询与恢复、与删除钩子对称补回计数 |
+| 月度发文统计 | `MonthlyStats` | `Joins` + `Group` + `Scan` 聚合、`COUNT(DISTINCT)` |
+
+刻意没有硬塞的内容：版本化 SQL 迁移已取代 `AutoMigrate`（便于约束与复合索引演进）；GORM 没有内置 `gorm:"version"` 标签的乐观锁，故显式比对版本号；并发计数已用原子表达式解决，无需 `FOR UPDATE`；单人博客没有多操作人审计字段，也不必用手动事务或保存点。
+
 ### 领域错误
 
-`ErrUserNotFound`、`ErrPostNotFound`、`ErrCommentNotFound`、`ErrNoPosts`、`ErrInvalidPage` 由 `model.go` 定义，业务层用 `%w` 包装底层错误，调用方用 `errors.Is` 判断。
+`ErrUserNotFound`、`ErrPostNotFound`、`ErrCommentNotFound`、`ErrNoPosts`、`ErrInvalidPage`、`ErrInvalidPostEdit`、`ErrVersionConflict`、`ErrInvalidTagName` 由 `model.go` 定义，业务层用 `%w` 包装底层错误，调用方用 `errors.Is` 判断。

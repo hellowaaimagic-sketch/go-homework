@@ -53,12 +53,12 @@ func TestMigrateCreatesTables(t *testing.T) {
 	db := openTestDB(t)
 	var names []string
 	err := db.Raw(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ?`,
-		[]string{"users", "posts", "comments"}).Scan(&names).Error
+		[]string{"users", "posts", "comments", "tags", "post_tags"}).Scan(&names).Error
 	if err != nil {
 		t.Fatalf("list tables: %v", err)
 	}
-	if len(names) != 3 {
-		t.Fatalf("tables: got %v, want users, posts, comments", names)
+	if len(names) != 5 {
+		t.Fatalf("tables: got %v, want users, posts, comments, tags, post_tags", names)
 	}
 }
 

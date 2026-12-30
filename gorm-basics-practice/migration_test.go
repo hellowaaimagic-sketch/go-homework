@@ -15,8 +15,8 @@ func TestMigrateIsIdempotentAndCreatesIndexesAndConstraints(t *testing.T) {
 	if err := db.Table("schema_migrations").Pluck("version", &versions).Error; err != nil {
 		t.Fatalf("list schema versions: %v", err)
 	}
-	if len(versions) != 1 || versions[0] != "001" {
-		t.Fatalf("schema versions: got %v, want [001]", versions)
+	if len(versions) != 2 || versions[0] != "001" || versions[1] != "002" {
+		t.Fatalf("schema versions: got %v, want [001 002]", versions)
 	}
 	for _, tc := range []struct {
 		model any
@@ -76,12 +76,30 @@ func TestMigrateMatchesModelSchema(t *testing.T) {
 
 func TestRollbackAndReapplyMigration(t *testing.T) {
 	db := openTestDB(t)
+	// 先回滚 002：只撤销标签与乐观锁相关改动，001 的表仍在。
 	if err := Rollback(db); err != nil {
-		t.Fatalf("rollback: %v", err)
+		t.Fatalf("rollback 002: %v", err)
+	}
+	for _, table := range []string{"tags", "post_tags"} {
+		if db.Migrator().HasTable(table) {
+			t.Errorf("table %s after rollback 002: got true, want false", table)
+		}
+	}
+	if db.Migrator().HasColumn(&Post{}, "version") {
+		t.Error("posts.version after rollback 002: got true, want false")
+	}
+	for _, table := range []string{"users", "posts", "comments"} {
+		if !db.Migrator().HasTable(table) {
+			t.Errorf("table %s after rollback 002: got false, want true", table)
+		}
+	}
+	// 再回滚 001：回到空库。
+	if err := Rollback(db); err != nil {
+		t.Fatalf("rollback 001: %v", err)
 	}
 	for _, table := range []string{"users", "posts", "comments"} {
 		if db.Migrator().HasTable(table) {
-			t.Errorf("table %s after rollback: got true, want false", table)
+			t.Errorf("table %s after rollback 001: got true, want false", table)
 		}
 	}
 	var versions []string
@@ -94,9 +112,12 @@ func TestRollbackAndReapplyMigration(t *testing.T) {
 	if err := Migrate(db); err != nil {
 		t.Fatalf("reapply migration: %v", err)
 	}
-	for _, table := range []string{"users", "posts", "comments"} {
+	for _, table := range []string{"users", "posts", "comments", "tags", "post_tags"} {
 		if !db.Migrator().HasTable(table) {
 			t.Errorf("table %s after reapply: got false, want true", table)
 		}
+	}
+	if !db.Migrator().HasColumn(&Post{}, "version") || !db.Migrator().HasColumn(&Post{}, "published") {
+		t.Error("posts columns after reapply: missing version or published")
 	}
 }
