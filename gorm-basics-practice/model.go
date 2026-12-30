@@ -1,80 +1,190 @@
 package blog
 
-import "gorm.io/gorm"
+import (
+	"errors"
+	"fmt"
+	"time"
 
-const noCommentStatus = "无评论"
+	"gorm.io/gorm"
+)
 
-// commentPostIDKey 存在当前删除语句上。按主键删除时，传入的 Comment 往往只有 ID，没有 PostID。
-const commentPostIDKey = "comment_post_id"
+const (
+	noCommentStatus  = "无评论"
+	hasCommentStatus = "有评论"
+)
+
+var (
+	ErrUserNotFound    = errors.New("user not found")
+	ErrPostNotFound    = errors.New("post not found")
+	ErrCommentNotFound = errors.New("comment not found")
+	ErrNoPosts         = errors.New("no posts")
+	ErrInvalidPage     = errors.New("invalid page")
+)
+
+// commentPostIDKey 与 postUserIDKey 保存本次删除影响到的父记录及行数，供 AfterDelete 原子回写。
+const (
+	commentPostIDKey = "comment_post_id"
+	postUserIDKey    = "post_user_id"
+)
 
 type User struct {
-	ID        uint `gorm:"primaryKey"`
-	Name      string
-	PostCount int
-	Posts     []Post `gorm:"foreignKey:UserID"`
+	ID        uint   `gorm:"primaryKey"`
+	Name      string `gorm:"not null"`
+	PostCount int    `gorm:"not null;default:0"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	DeletedAt gorm.DeletedAt `gorm:"index"`
+	Posts     []Post         `gorm:"foreignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:RESTRICT"`
 }
 
 type Post struct {
-	ID            uint `gorm:"primaryKey"`
-	Title         string
+	ID            uint   `gorm:"primaryKey"`
+	Title         string `gorm:"not null"`
 	Content       string
-	UserID        uint
-	CommentStatus string    `gorm:"default:无评论"`
-	Comments      []Comment `gorm:"foreignKey:PostID"`
+	UserID        uint   `gorm:"not null;index"`
+	CommentStatus string `gorm:"default:无评论;not null"`
+	CommentCount  int    `gorm:"not null;default:0"`
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	DeletedAt     gorm.DeletedAt `gorm:"index"`
+	Comments      []Comment      `gorm:"foreignKey:PostID;constraint:OnUpdate:CASCADE,OnDelete:RESTRICT"`
 }
 
 type Comment struct {
-	ID      uint `gorm:"primaryKey"`
-	Content string
-	PostID  uint
+	ID        uint `gorm:"primaryKey"`
+	Content   string
+	PostID    uint `gorm:"not null;index"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	DeletedAt gorm.DeletedAt `gorm:"index"`
 }
 
-// AfterCreate 在文章写入后把作者的文章数加一。用表达式更新，避免先读再写丢掉并发增量。
+// AfterCreate 用表达式自增作者文章数，避免读改写丢掉并发增量；没有匹配作者时返回错误回滚文章创建。
 func (p *Post) AfterCreate(tx *gorm.DB) error {
-	return tx.Model(&User{}).Where("id = ?", p.UserID).
-		UpdateColumn("post_count", gorm.Expr("post_count + ?", 1)).Error
-}
-
-// BeforeDelete 记下评论所属文章。后续 AfterDelete 要按这个文章统计剩余评论。
-func (c *Comment) BeforeDelete(tx *gorm.DB) error {
-	postID := c.PostID
-	if postID == 0 && c.ID != 0 {
-		var existing Comment
-		err := tx.Session(&gorm.Session{NewDB: true}).
-			Select("post_id").
-			First(&existing, c.ID).Error
-		if err != nil {
-			return err
-		}
-		postID = existing.PostID
+	result := tx.Session(&gorm.Session{NewDB: true}).Model(&User{}).
+		Where("id = ?", p.UserID).
+		UpdateColumn("post_count", gorm.Expr("post_count + ?", 1))
+	if result.Error != nil {
+		return result.Error
 	}
-	tx.Statement.Set(commentPostIDKey, postID)
+	if result.RowsAffected == 0 {
+		return ErrUserNotFound
+	}
 	return nil
 }
 
-// AfterDelete 在评论删光后把文章标成「无评论」。还有评论时不改状态。
-func (c *Comment) AfterDelete(tx *gorm.DB) error {
-	postID, ok := commentPostID(tx)
-	if !ok || postID == 0 {
+// BeforeDelete 按实际删除条件解析受影响的用户，使只带主键或批量删除也能递减计数。
+func (p *Post) BeforeDelete(tx *gorm.DB) error {
+	affected, err := affectedParents(tx, &Post{}, p.ID, p.UserID, "user_id")
+	if err != nil {
+		return err
+	}
+	tx.Statement.Set(postUserIDKey, affected)
+	return nil
+}
+
+// AfterDelete 原子递减受影响用户的文章数，post_count 守卫防止并发删除把它减成负数。
+func (p *Post) AfterDelete(tx *gorm.DB) error {
+	affected, ok := parentCounts(tx, postUserIDKey)
+	if !ok {
 		return nil
 	}
 	db := tx.Session(&gorm.Session{NewDB: true})
-	var count int64
-	if err := db.Model(&Comment{}).Where("post_id = ?", postID).Count(&count).Error; err != nil {
-		return err
+	for userID, delta := range affected {
+		if userID == 0 || delta <= 0 {
+			continue
+		}
+		if err := db.Model(&User{}).Where("id = ? AND post_count >= ?", userID, delta).
+			UpdateColumn("post_count", gorm.Expr("post_count - ?", delta)).Error; err != nil {
+			return err
+		}
 	}
-	if count != 0 {
-		return nil
-	}
-	return db.Model(&Post{}).Where("id = ?", postID).
-		Update("comment_status", noCommentStatus).Error
+	return nil
 }
 
-func commentPostID(tx *gorm.DB) (uint, bool) {
-	v, ok := tx.Get(commentPostIDKey)
-	if !ok {
-		return 0, false
+// AfterCreate 原子递增文章评论数。历史契约要求直接 db.Create 评论时不改 comment_status，
+// 业务写入口 BlogService 会另行同步状态，读取时也按 comment_count 推导。
+func (c *Comment) AfterCreate(tx *gorm.DB) error {
+	result := tx.Session(&gorm.Session{NewDB: true}).Model(&Post{}).
+		Where("id = ?", c.PostID).
+		UpdateColumn("comment_count", gorm.Expr("comment_count + ?", 1))
+	if result.Error != nil {
+		return result.Error
 	}
-	postID, ok := v.(uint)
-	return postID, ok
+	if result.RowsAffected == 0 {
+		return ErrPostNotFound
+	}
+	return nil
+}
+
+// BeforeDelete 按实际删除条件解析待删评论所属文章及条数，避免依赖调用方传入 PostID。
+func (c *Comment) BeforeDelete(tx *gorm.DB) error {
+	affected, err := affectedParents(tx, &Comment{}, c.ID, c.PostID, "post_id")
+	if err != nil {
+		return err
+	}
+	tx.Statement.Set(commentPostIDKey, affected)
+	return nil
+}
+
+// AfterDelete 用一条 UPDATE 同时递减评论数并推导状态，消除先 Count 再 Update 的竞态。
+func (c *Comment) AfterDelete(tx *gorm.DB) error {
+	affected, ok := parentCounts(tx, commentPostIDKey)
+	if !ok {
+		return nil
+	}
+	db := tx.Session(&gorm.Session{NewDB: true})
+	for postID, delta := range affected {
+		if postID == 0 || delta <= 0 {
+			continue
+		}
+		// CASE 表达式以旧值计算新计数，最后一条评论删除时同步把状态置回「无评论」。
+		if err := db.Model(&Post{}).Where("id = ?", postID).UpdateColumns(map[string]any{
+			"comment_count": gorm.Expr("CASE WHEN comment_count >= ? THEN comment_count - ? ELSE 0 END", delta, delta),
+			"comment_status": gorm.Expr("CASE WHEN comment_count > ? THEN ? ELSE ? END",
+				delta, hasCommentStatus, noCommentStatus),
+		}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// affectedParents 复用删除语句的 WHERE 条件，在执行删除前统计每个父记录将被删除的行数。
+func affectedParents(tx *gorm.DB, model any, id, parentID uint, column string) (map[uint]int64, error) {
+	if column != "user_id" && column != "post_id" {
+		return nil, fmt.Errorf("unsupported parent column %q", column)
+	}
+	db := tx.Session(&gorm.Session{NewDB: true}).Model(model)
+	if id != 0 {
+		db = db.Where("id = ?", id)
+	}
+	if parentID != 0 {
+		db = db.Where(column+" = ?", parentID)
+	}
+	if where, ok := tx.Statement.Clauses["WHERE"]; ok && where.Expression != nil {
+		db = db.Clauses(where.Expression)
+	}
+	var rows []struct {
+		ParentID uint
+		Cnt      int64
+	}
+	if err := db.Select(column + " AS parent_id, COUNT(*) AS cnt").
+		Group(column).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	affected := make(map[uint]int64, len(rows))
+	for _, row := range rows {
+		affected[row.ParentID] = row.Cnt
+	}
+	return affected, nil
+}
+
+func parentCounts(tx *gorm.DB, key string) (map[uint]int64, bool) {
+	v, ok := tx.Get(key)
+	if !ok {
+		return nil, false
+	}
+	affected, ok := v.(map[uint]int64)
+	return affected, ok
 }

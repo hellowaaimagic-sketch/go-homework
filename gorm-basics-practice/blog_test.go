@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/glebarez/sqlite"
 	"github.com/joho/godotenv"
 	"gorm.io/gorm"
 )
@@ -35,7 +34,7 @@ func openTestDB(t *testing.T) *gorm.DB {
 		}
 		t.Logf("sqlite file: %s", dsn)
 	}
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	db, err := OpenDB(dsn)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
@@ -43,7 +42,6 @@ func openTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("sql db: %v", err)
 	}
-	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := Migrate(db); err != nil {
 		t.Fatalf("migrate: %v", err)
