@@ -1,0 +1,17 @@
+DROP TRIGGER IF EXISTS posts_au;
+DROP TRIGGER IF EXISTS posts_ad;
+DROP TRIGGER IF EXISTS posts_ai;
+DROP TABLE IF EXISTS posts_fts;
+DROP INDEX IF EXISTS idx_comments_live_by_post;
+DROP INDEX IF EXISTS idx_posts_live_top;
+DROP INDEX IF EXISTS idx_posts_user_deleted_id;
+DROP INDEX IF EXISTS idx_posts_published_deleted_id;
+DROP TRIGGER IF EXISTS trg_tags_validate_update;
+DROP TRIGGER IF EXISTS trg_tags_validate_insert;
+DROP TRIGGER IF EXISTS trg_comments_validate_update;
+DROP TRIGGER IF EXISTS trg_comments_validate_insert;
+DROP TRIGGER IF EXISTS trg_posts_validate_update;
+DROP TRIGGER IF EXISTS trg_posts_validate_insert;
+DROP TRIGGER IF EXISTS trg_users_validate_update;
+DROP TRIGGER IF EXISTS trg_users_validate_insert;
+ALTER TABLE schema_migrations DROP COLUMN checksum;

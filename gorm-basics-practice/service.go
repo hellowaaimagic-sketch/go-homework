@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -47,6 +48,12 @@ func NewBlogServiceWithStore(store postStore) *BlogService {
 }
 
 func (s *BlogService) CreatePost(ctx context.Context, userID uint, title, content string) (Post, error) {
+	if err := validateTitle(title); err != nil {
+		return Post{}, fmt.Errorf("create post: %w", err)
+	}
+	if err := validateContent(content); err != nil {
+		return Post{}, fmt.Errorf("create post: %w", err)
+	}
 	var post Post
 	err := s.store.WithTx(ctx, func(tx postStore) error {
 		if _, err := tx.FindUser(ctx, userID); err != nil {
@@ -67,8 +74,11 @@ func (s *BlogService) CreatePostWithTags(ctx context.Context, userID uint, title
 	if err != nil {
 		return Post{}, fmt.Errorf("create post with tags: %w", err)
 	}
-	if strings.TrimSpace(title) == "" {
-		return Post{}, fmt.Errorf("create post with tags: %w", ErrInvalidPostEdit)
+	if err := validateTitle(title); err != nil {
+		return Post{}, fmt.Errorf("create post with tags: %w", err)
+	}
+	if err := validateContent(content); err != nil {
+		return Post{}, fmt.Errorf("create post with tags: %w", err)
 	}
 	var post Post
 	err = s.store.WithTx(ctx, func(tx postStore) error {
@@ -90,7 +100,7 @@ func (s *BlogService) CreatePostWithTags(ctx context.Context, userID uint, title
 
 func (s *BlogService) DeletePost(ctx context.Context, postID uint) error {
 	return s.store.WithTx(ctx, func(tx postStore) error {
-		post, err := tx.FindPost(ctx, postID)
+		post, err := tx.FindPostForWrite(ctx, postID)
 		if err != nil {
 			return err
 		}
@@ -99,9 +109,12 @@ func (s *BlogService) DeletePost(ctx context.Context, postID uint) error {
 }
 
 func (s *BlogService) CreateComment(ctx context.Context, postID uint, content string) (Comment, error) {
+	if err := validateComment(content); err != nil {
+		return Comment{}, fmt.Errorf("create comment: %w", err)
+	}
 	var comment Comment
 	err := s.store.WithTx(ctx, func(tx postStore) error {
-		if _, err := tx.FindPost(ctx, postID); err != nil {
+		if _, err := tx.FindPostForWrite(ctx, postID); err != nil {
 			return err
 		}
 		comment = Comment{Content: content, PostID: postID}
@@ -164,7 +177,7 @@ func (s *BlogService) ListPublicPosts(ctx context.Context, filter PostFilter) ([
 func (s *BlogService) EditPost(ctx context.Context, postID uint, expectedVersion int, edit PostEdit) (Post, error) {
 	var updated Post
 	err := s.store.WithTx(ctx, func(tx postStore) error {
-		current, err := tx.FindPost(ctx, postID)
+		current, err := tx.FindPostForWrite(ctx, postID)
 		if err != nil {
 			return err
 		}
@@ -175,13 +188,16 @@ func (s *BlogService) EditPost(ctx context.Context, postID uint, expectedVersion
 		var columns []string
 		if edit.Title != nil {
 			title := strings.TrimSpace(*edit.Title)
-			if title == "" {
-				return ErrInvalidPostEdit
+			if err := validateTitle(title); err != nil {
+				return err
 			}
 			fields["title"] = title
 			columns = append(columns, "title")
 		}
 		if edit.Content != nil {
+			if err := validateContent(*edit.Content); err != nil {
+				return err
+			}
 			fields["content"] = *edit.Content
 			columns = append(columns, "content")
 		}
@@ -199,7 +215,7 @@ func (s *BlogService) EditPost(ctx context.Context, postID uint, expectedVersion
 		if affected == 0 {
 			return ErrVersionConflict
 		}
-		updated, err = tx.FindPost(ctx, postID)
+		updated, err = tx.FindPostForWrite(ctx, postID)
 		return err
 	})
 	if err != nil {
@@ -211,12 +227,15 @@ func (s *BlogService) EditPost(ctx context.Context, postID uint, expectedVersion
 // ReplacePostContent 用 Save 全量替换标题与正文（允许把正文清空），同样受版本号保护。
 func (s *BlogService) ReplacePostContent(ctx context.Context, postID uint, expectedVersion int, title, content string) (Post, error) {
 	title = strings.TrimSpace(title)
-	if title == "" {
-		return Post{}, fmt.Errorf("replace post %d: %w", postID, ErrInvalidPostEdit)
+	if err := validateTitle(title); err != nil {
+		return Post{}, fmt.Errorf("replace post %d: %w", postID, err)
+	}
+	if err := validateContent(content); err != nil {
+		return Post{}, fmt.Errorf("replace post %d: %w", postID, err)
 	}
 	var updated Post
 	err := s.store.WithTx(ctx, func(tx postStore) error {
-		post, err := tx.FindPost(ctx, postID)
+		post, err := tx.FindPostForWrite(ctx, postID)
 		if err != nil {
 			return err
 		}
@@ -233,7 +252,7 @@ func (s *BlogService) ReplacePostContent(ctx context.Context, postID uint, expec
 		if affected == 0 {
 			return ErrVersionConflict
 		}
-		updated, err = tx.FindPost(ctx, postID)
+		updated, err = tx.FindPostForWrite(ctx, postID)
 		return err
 	})
 	if err != nil {
@@ -246,7 +265,7 @@ func (s *BlogService) ReplacePostContent(ctx context.Context, postID uint, expec
 func (s *BlogService) PublishPost(ctx context.Context, postID uint, expectedVersion int, published bool) (Post, error) {
 	var updated Post
 	err := s.store.WithTx(ctx, func(tx postStore) error {
-		current, err := tx.FindPost(ctx, postID)
+		current, err := tx.FindPostForWrite(ctx, postID)
 		if err != nil {
 			return err
 		}
@@ -261,7 +280,7 @@ func (s *BlogService) PublishPost(ctx context.Context, postID uint, expectedVers
 		if affected == 0 {
 			return ErrVersionConflict
 		}
-		updated, err = tx.FindPost(ctx, postID)
+		updated, err = tx.FindPostForWrite(ctx, postID)
 		return err
 	})
 	if err != nil {
@@ -274,7 +293,7 @@ func (s *BlogService) PublishPost(ctx context.Context, postID uint, expectedVers
 func (s *BlogService) SetPostTags(ctx context.Context, postID uint, names []string) ([]Tag, error) {
 	var tags []Tag
 	err := s.store.WithTx(ctx, func(tx postStore) error {
-		post, err := tx.FindPost(ctx, postID)
+		post, err := tx.FindPostForWrite(ctx, postID)
 		if err != nil {
 			return err
 		}
@@ -298,7 +317,7 @@ func (s *BlogService) SetPostTags(ctx context.Context, postID uint, names []stri
 func (s *BlogService) AddPostTags(ctx context.Context, postID uint, names []string) ([]Tag, error) {
 	var tags []Tag
 	err := s.store.WithTx(ctx, func(tx postStore) error {
-		post, err := tx.FindPost(ctx, postID)
+		post, err := tx.FindPostForWrite(ctx, postID)
 		if err != nil {
 			return err
 		}
@@ -324,7 +343,7 @@ func (s *BlogService) AddPostTags(ctx context.Context, postID uint, names []stri
 func (s *BlogService) RemovePostTags(ctx context.Context, postID uint, names []string) ([]Tag, error) {
 	var tags []Tag
 	err := s.store.WithTx(ctx, func(tx postStore) error {
-		post, err := tx.FindPost(ctx, postID)
+		post, err := tx.FindPostForWrite(ctx, postID)
 		if err != nil {
 			return err
 		}
@@ -348,7 +367,7 @@ func (s *BlogService) RemovePostTags(ctx context.Context, postID uint, names []s
 
 func (s *BlogService) ClearPostTags(ctx context.Context, postID uint) error {
 	return s.store.WithTx(ctx, func(tx postStore) error {
-		post, err := tx.FindPost(ctx, postID)
+		post, err := tx.FindPostForWrite(ctx, postID)
 		if err != nil {
 			return err
 		}
@@ -357,7 +376,7 @@ func (s *BlogService) ClearPostTags(ctx context.Context, postID uint) error {
 }
 
 func (s *BlogService) ListPostTags(ctx context.Context, postID uint) ([]Tag, error) {
-	post, err := s.store.FindPost(ctx, postID)
+	post, err := s.store.FindPostForWrite(ctx, postID)
 	if err != nil {
 		return nil, fmt.Errorf("list post %d tags: %w", postID, err)
 	}
@@ -369,7 +388,7 @@ func (s *BlogService) ListPostTags(ctx context.Context, postID uint) ([]Tag, err
 }
 
 func (s *BlogService) CountPostTags(ctx context.Context, postID uint) (int64, error) {
-	post, err := s.store.FindPost(ctx, postID)
+	post, err := s.store.FindPostForWrite(ctx, postID)
 	if err != nil {
 		return 0, fmt.Errorf("count post %d tags: %w", postID, err)
 	}
@@ -407,7 +426,7 @@ func (s *BlogService) RestorePost(ctx context.Context, postID uint) (Post, error
 		if err := tx.RestorePost(ctx, &post); err != nil {
 			return err
 		}
-		restored, err = tx.FindPost(ctx, postID)
+		restored, err = tx.FindPostForWrite(ctx, postID)
 		return err
 	})
 	if err != nil {
@@ -477,4 +496,91 @@ func resolveTags(ctx context.Context, tx postStore, names []string) ([]Tag, erro
 		tags = append(tags, tag)
 	}
 	return tags, nil
+}
+
+// 与 003 迁移中的库级触发器保持一致的应用层校验，提前给出领域错误。
+const (
+	maxTitleLength   = 200
+	maxContentLength = 100000
+	maxCommentLength = 10000
+)
+
+func validateTitle(title string) error {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" || len([]rune(trimmed)) > maxTitleLength {
+		return ErrInvalidPostEdit
+	}
+	return nil
+}
+
+func validateContent(content string) error {
+	if len([]rune(content)) > maxContentLength {
+		return ErrInvalidPostEdit
+	}
+	return nil
+}
+
+func validateComment(content string) error {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" || len([]rune(content)) > maxCommentLength {
+		return ErrInvalidComment
+	}
+	return nil
+}
+
+// PurgeExpiredDeleted 按保留期物理清除过期的软删除文章、评论与用户。
+// 先删子行再删父行，保持 RESTRICT 外键与 post_tags 级联契约，跳过计数钩子。
+func (s *BlogService) PurgeExpiredDeleted(ctx context.Context, retention time.Duration) (int, error) {
+	if retention <= 0 {
+		return 0, ErrInvalidRetention
+	}
+	cutoff := time.Now().Add(-retention)
+	purged := 0
+	err := s.store.WithTx(ctx, func(tx postStore) error {
+		posts, err := tx.ExpiredDeletedPosts(ctx, cutoff)
+		if err != nil {
+			return err
+		}
+		for _, post := range posts {
+			if err := tx.HardDeleteCommentsOfPost(ctx, post.ID); err != nil {
+				return err
+			}
+			if err := tx.HardDeletePost(ctx, post.ID); err != nil {
+				return err
+			}
+			purged++
+		}
+		users, err := tx.ExpiredDeletedUsers(ctx, cutoff)
+		if err != nil {
+			return err
+		}
+		for _, user := range users {
+			if err := tx.HardDeleteUser(ctx, user.ID); err != nil {
+				return fmt.Errorf("purge user %d (still referenced by live posts): %w", user.ID, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, fmt.Errorf("purge expired deleted: %w", err)
+	}
+	return purged, nil
+}
+
+// SoftDeleteUser 防止产生孤儿作者：存在未删除文章时拒绝软删除用户。
+func (s *BlogService) SoftDeleteUser(ctx context.Context, userID uint) error {
+	return s.store.WithTx(ctx, func(tx postStore) error {
+		user, err := tx.FindUser(ctx, userID)
+		if err != nil {
+			return err
+		}
+		count, err := tx.CountLivePostsOfUser(ctx, userID)
+		if err != nil {
+			return err
+		}
+		if count > 0 {
+			return ErrUserHasPosts
+		}
+		return tx.DeleteUser(ctx, &user)
+	})
 }

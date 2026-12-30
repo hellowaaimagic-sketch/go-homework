@@ -2,7 +2,10 @@ package blog
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -348,5 +351,277 @@ func TestConcurrentPostEditsOnlyOneWins(t *testing.T) {
 	}
 	if got := loadPost(t, db, post.ID); got.Version != 1 {
 		t.Fatalf("version after concurrent edits: got %d, want 1", got.Version)
+	}
+}
+
+func TestProductionTriggersRejectInvalidData(t *testing.T) {
+	db := openTestDB(t)
+	if err := db.Create(&User{Name: "   "}).Error; err == nil {
+		t.Error("blank user name: want trigger rejection")
+	}
+	if err := db.Create(&User{Name: strings.Repeat("a", 65)}).Error; err == nil {
+		t.Error("overlong user name: want trigger rejection")
+	}
+	user := User{Name: "alice"}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&Post{Title: "   ", UserID: user.ID}).Error; err == nil {
+		t.Error("blank post title: want trigger rejection")
+	}
+	if err := db.Create(&Post{Title: strings.Repeat("a", 201), UserID: user.ID}).Error; err == nil {
+		t.Error("overlong post title: want trigger rejection")
+	}
+	post := Post{Title: "valid", Content: "body", UserID: user.ID}
+	if err := db.Create(&post).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&Comment{Content: " ", PostID: post.ID}).Error; err == nil {
+		t.Error("blank comment: want trigger rejection")
+	}
+	if err := db.Create(&Tag{Name: strings.Repeat("t", 33)}).Error; err == nil {
+		t.Error("overlong tag name: want trigger rejection")
+	}
+	for _, tc := range []struct {
+		column string
+		value  any
+	}{
+		{"comment_count", -1},
+		{"version", -1},
+		{"comment_status", "bogus"},
+		{"published", 2},
+	} {
+		if err := db.Model(&Post{}).Where("id = ?", post.ID).Update(tc.column, tc.value).Error; err == nil {
+			t.Errorf("posts.%s = %v: want trigger rejection", tc.column, tc.value)
+		}
+	}
+	if err := db.Model(&User{}).Where("id = ?", user.ID).Update("post_count", -1).Error; err == nil {
+		t.Error("negative post_count: want trigger rejection")
+	}
+}
+
+func TestMigrationChecksumRejectsTamperedRecord(t *testing.T) {
+	db := openTestDB(t)
+	content, err := migrationFiles.ReadFile("migrations/003_production_hardening.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(content)
+	want := hex.EncodeToString(sum[:])
+	var got string
+	if err := db.Table("schema_migrations").Where("version = ?", "003").Pluck("checksum", &got).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("003 checksum: got %s, want %s", got, want)
+	}
+	if err := db.Table("schema_migrations").Where("version = ?", "003").
+		Update("checksum", "tampered").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(db); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("tampered checksum: got %v, want checksum mismatch", err)
+	}
+}
+
+func TestFTSKeywordSearchAndSoftDeleteSync(t *testing.T) {
+	db := openTestDB(t)
+	svc := NewBlogService(db)
+	ctx := context.Background()
+	user := User{Name: "alice"}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	post, err := svc.CreatePost(ctx, user.ID, "gorm guide", "basics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PublishPost(ctx, post.ID, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	cnPost, err := svc.CreatePost(ctx, user.ID, "基础教程", "中文内容")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PublishPost(ctx, cnPost.ID, 0, true); err != nil {
+		t.Fatal(err)
+	}
+
+	posts, total, err := svc.ListPublicPosts(ctx, PostFilter{Keyword: "gorm"})
+	if err != nil || total != 1 || posts[0].ID != post.ID {
+		t.Fatalf("FTS keyword gorm: got total %d posts %+v err %v", total, posts, err)
+	}
+	// 中文关键词回退 LIKE。
+	posts, total, err = svc.ListPublicPosts(ctx, PostFilter{Keyword: "基础"})
+	if err != nil || total != 1 || posts[0].ID != cnPost.ID {
+		t.Fatalf("LIKE keyword 基础: got total %d posts %+v err %v", total, posts, err)
+	}
+	// 编辑标题后 FTS 同步更新。
+	if _, err := svc.EditPost(ctx, post.ID, 1, PostEdit{Title: ptr("database guide")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, total, err := svc.ListPublicPosts(ctx, PostFilter{Keyword: "gorm"}); err != nil || total != 0 {
+		t.Fatalf("FTS after title edit: got total %d err %v, want 0", total, err)
+	}
+	// 恢复原标题后验证软删除与恢复的 FTS 同步。
+	if _, err := svc.EditPost(ctx, post.ID, 2, PostEdit{Title: ptr("gorm guide")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DeletePost(ctx, post.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, total, err := svc.ListPublicPosts(ctx, PostFilter{Keyword: "gorm"}); err != nil || total != 0 {
+		t.Fatalf("FTS after soft delete: got total %d err %v, want 0", total, err)
+	}
+	if _, err := svc.RestorePost(ctx, post.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, total, err := svc.ListPublicPosts(ctx, PostFilter{Keyword: "gorm"}); err != nil || total != 1 {
+		t.Fatalf("FTS after restore: got total %d err %v, want 1", total, err)
+	}
+}
+
+func TestPurgeExpiredDeletedAndSoftDeleteUserGuard(t *testing.T) {
+	db := openTestDB(t)
+	svc := NewBlogService(db)
+	ctx := context.Background()
+	user := User{Name: "alice"}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	post, err := svc.CreatePostWithTags(ctx, user.ID, "expired", "c", []string{"old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	comment, err := svc.CreateComment(ctx, post.ID, "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DeleteComment(ctx, comment.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DeletePost(ctx, post.ID); err != nil {
+		t.Fatal(err)
+	}
+	// 未到保留期的数据不应被清除。
+	if purged, err := svc.PurgeExpiredDeleted(ctx, 24*time.Hour); err != nil || purged != 0 {
+		t.Fatalf("purge within retention: got %d err %v, want 0", purged, err)
+	}
+	stale := time.Now().Add(-48 * time.Hour)
+	if err := db.Unscoped().Model(&Comment{}).Where("id = ?", comment.ID).
+		Update("deleted_at", stale).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Unscoped().Model(&Post{}).Where("id = ?", post.ID).
+		Update("deleted_at", stale).Error; err != nil {
+		t.Fatal(err)
+	}
+	if purged, err := svc.PurgeExpiredDeleted(ctx, 24*time.Hour); err != nil || purged != 1 {
+		t.Fatalf("purge expired: got %d err %v, want 1", purged, err)
+	}
+	var count int64
+	if err := db.Unscoped().Model(&Comment{}).Where("post_id = ?", post.ID).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("comments after purge: got %d, want 0", count)
+	}
+	if err := db.Unscoped().First(&Post{}, post.ID).Error; !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("post after purge: got %v, want ErrRecordNotFound", err)
+	}
+	if err := db.Table("post_tags").Where("post_id = ?", post.ID).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("post_tags after purge: got %d, want 0", count)
+	}
+
+	// 无未删文章的用户可软删除；过期后可彻底清除。
+	if err := svc.SoftDeleteUser(ctx, user.ID); err != nil {
+		t.Fatalf("soft delete user without posts: %v", err)
+	}
+	if err := db.Unscoped().Model(&User{}).Where("id = ?", user.ID).
+		Update("deleted_at", stale).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PurgeExpiredDeleted(ctx, 24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Unscoped().First(&User{}, user.ID).Error; !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("user after purge: got %v, want ErrRecordNotFound", err)
+	}
+
+	// 存在未删文章时拒绝软删除用户，防止孤儿作者。
+	owner := User{Name: "bob"}
+	if err := db.Create(&owner).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreatePost(ctx, owner.ID, "live", "c"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SoftDeleteUser(ctx, owner.ID); !errors.Is(err, ErrUserHasPosts) {
+		t.Fatalf("soft delete user with live posts: got %v, want %v", err, ErrUserHasPosts)
+	}
+	if _, err := svc.PurgeExpiredDeleted(ctx, 24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRestorePostIncrementsVersionAndStaleParentIDDeletion(t *testing.T) {
+	db := openTestDB(t)
+	svc := NewBlogService(db)
+	ctx := context.Background()
+	user, post := seedUserPost(t, db)
+	if err := svc.DeletePost(ctx, post.ID); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := svc.RestorePost(ctx, post.ID)
+	if err != nil || restored.Version != 1 {
+		t.Fatalf("restore version: got %d err %v, want 1", restored.Version, err)
+	}
+	// 传入过期 UserID 的删除不应导致 post_count 少减。
+	if err := db.Delete(&Post{ID: post.ID, UserID: 999}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got := loadUser(t, db, user.ID).PostCount; got != 0 {
+		t.Fatalf("post_count after stale parentID delete: got %d, want 0", got)
+	}
+}
+
+func TestOpenDBWithOptionsWALAndConcurrentMigrate(t *testing.T) {
+	dsn := filepath.Join(t.TempDir(), "wal.db")
+	db, err := OpenDBWithOptions(dsn, PoolOptions{MaxOpenConns: 4, WAL: true})
+	if err != nil {
+		t.Fatalf("open WAL db: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	var mode string
+	if err := db.Raw("PRAGMA journal_mode").Scan(&mode).Error; err != nil {
+		t.Fatal(err)
+	}
+	if mode != "wal" {
+		t.Fatalf("journal_mode: got %q, want wal", mode)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := Migrate(db); err != nil {
+				t.Errorf("concurrent migrate: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	var versions []string
+	if err := db.Table("schema_migrations").Order("version").Pluck("version", &versions).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(versions) != 3 {
+		t.Fatalf("schema versions after concurrent migrate: got %v, want [001 002 003]", versions)
 	}
 }

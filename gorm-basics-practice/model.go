@@ -1,6 +1,7 @@
 package blog
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -14,14 +15,17 @@ const (
 )
 
 var (
-	ErrUserNotFound    = errors.New("user not found")
-	ErrPostNotFound    = errors.New("post not found")
-	ErrCommentNotFound = errors.New("comment not found")
-	ErrNoPosts         = errors.New("no posts")
-	ErrInvalidPage     = errors.New("invalid page")
-	ErrInvalidPostEdit = errors.New("invalid post edit")
-	ErrVersionConflict = errors.New("post version conflict")
-	ErrInvalidTagName  = errors.New("invalid tag name")
+	ErrUserNotFound     = errors.New("user not found")
+	ErrPostNotFound     = errors.New("post not found")
+	ErrCommentNotFound  = errors.New("comment not found")
+	ErrNoPosts          = errors.New("no posts")
+	ErrInvalidPage      = errors.New("invalid page")
+	ErrInvalidPostEdit  = errors.New("invalid post edit")
+	ErrInvalidComment   = errors.New("invalid comment")
+	ErrVersionConflict  = errors.New("post version conflict")
+	ErrInvalidTagName   = errors.New("invalid tag name")
+	ErrUserHasPosts     = errors.New("user still has live posts")
+	ErrInvalidRetention = errors.New("invalid retention period")
 )
 
 // commentPostIDKey 与 postUserIDKey 保存本次删除影响到的父记录及行数，供 AfterDelete 原子回写。
@@ -91,7 +95,7 @@ func (p *Post) AfterCreate(tx *gorm.DB) error {
 
 // BeforeDelete 按实际删除条件解析受影响的用户，使只带主键或批量删除也能递减计数。
 func (p *Post) BeforeDelete(tx *gorm.DB) error {
-	affected, err := affectedParents(tx, &Post{}, p.ID, p.UserID, "user_id")
+	affected, err := affectedParents(tx, &Post{}, p.ID, "user_id")
 	if err != nil {
 		return err
 	}
@@ -110,9 +114,14 @@ func (p *Post) AfterDelete(tx *gorm.DB) error {
 		if userID == 0 || delta <= 0 {
 			continue
 		}
-		if err := db.Model(&User{}).Where("id = ? AND post_count >= ?", userID, delta).
-			UpdateColumn("post_count", gorm.Expr("post_count - ?", delta)).Error; err != nil {
-			return err
+		result := db.Model(&User{}).Where("id = ? AND post_count >= ?", userID, delta).
+			UpdateColumn("post_count", gorm.Expr("post_count - ?", delta))
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			tx.Logger.Warn(context.Background(),
+				fmt.Sprintf("post_count drift: user %d has fewer than %d posts", userID, delta))
 		}
 	}
 	return nil
@@ -135,7 +144,7 @@ func (c *Comment) AfterCreate(tx *gorm.DB) error {
 
 // BeforeDelete 按实际删除条件解析待删评论所属文章及条数，避免依赖调用方传入 PostID。
 func (c *Comment) BeforeDelete(tx *gorm.DB) error {
-	affected, err := affectedParents(tx, &Comment{}, c.ID, c.PostID, "post_id")
+	affected, err := affectedParents(tx, &Comment{}, c.ID, "post_id")
 	if err != nil {
 		return err
 	}
@@ -167,16 +176,14 @@ func (c *Comment) AfterDelete(tx *gorm.DB) error {
 }
 
 // affectedParents 复用删除语句的 WHERE 条件，在执行删除前统计每个父记录将被删除的行数。
-func affectedParents(tx *gorm.DB, model any, id, parentID uint, column string) (map[uint]int64, error) {
+// 不叠加钩子接收者的 parentID：真实删除范围由主键与原 WHERE 决定，避免调用方传入过期父 ID 时少算。
+func affectedParents(tx *gorm.DB, model any, id uint, column string) (map[uint]int64, error) {
 	if column != "user_id" && column != "post_id" {
 		return nil, fmt.Errorf("unsupported parent column %q", column)
 	}
 	db := tx.Session(&gorm.Session{NewDB: true}).Model(model)
 	if id != 0 {
 		db = db.Where("id = ?", id)
-	}
-	if parentID != 0 {
-		db = db.Where(column+" = ?", parentID)
 	}
 	if where, ok := tx.Statement.Clauses["WHERE"]; ok && where.Expression != nil {
 		db = db.Clauses(where.Expression)

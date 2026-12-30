@@ -29,7 +29,7 @@ go test -race -v ./...
 - `Comment`：`ID`、`Content`、`PostID`、`CreatedAt`、`UpdatedAt`、`DeletedAt`
 - 外键、非空约束、索引与 `ON DELETE RESTRICT` 由 [migrations/001_init.sql](migrations/001_init.sql) 定义，并与模型标签保持一致；禁止数据库级联删除是为了不让钩子被绕过。
 
-`Migrate` 执行版本化 SQL 迁移并记录在 `schema_migrations`，幂等且可重复调用；`Rollback` 回滚最近一个版本。生产连接请用 `OpenDB(dsn)`，它会强制打开 SQLite 的 `foreign_keys(1)` 与 `busy_timeout(5000)`，并限制单连接。
+`Migrate` 执行版本化 SQL 迁移并记录在 `schema_migrations`，幂等且可重复调用；`Rollback` 逐版回滚最近一个版本。迁移在 `BEGIN IMMEDIATE` 写锁事务内执行并记录脚本 checksum，防止多进程并发迁移与篡改已发布迁移。`OpenDB(dsn)` 保持单连接并强制打开 SQLite 的 `foreign_keys(1)` 与 `busy_timeout(5000)`；生产文件库可用 `OpenDBWithOptions(dsn, PoolOptions{MaxOpenConns: 4, WAL: true})` 开启 WAL 与连接池调优。
 
 ### 题目2：关键查询
 
@@ -60,6 +60,16 @@ go test -race -v ./...
 
 刻意没有硬塞的内容：版本化 SQL 迁移已取代 `AutoMigrate`（便于约束与复合索引演进）；GORM 没有内置 `gorm:"version"` 标签的乐观锁，故显式比对版本号；并发计数已用原子表达式解决，无需 `FOR UPDATE`；单人博客没有多操作人审计字段，也不必用手动事务或保存点。
 
+### 生产级数据库强化（003）
+
+在保持 `001`/`002` 与全部题目契约不变的前提下，[migrations/003_production_hardening.sql](migrations/003_production_hardening.sql) 追加了单实例 SQLite 生产所需的能力：
+
+- **库级数据完整性**：`BEFORE INSERT/UPDATE` 触发器校验非空/空白、长度上限（用户名 64、标题 200、正文 100000、评论 10000、标签 32）、计数非负与 `comment_status` 枚举；避免在 `foreign_keys=ON` 事务内重建表。
+- **按查询模式建复合索引**：`(published, deleted_at, id DESC)`、`(user_id, deleted_at, id DESC)`、`(deleted_at, comment_count DESC, id ASC)`、`(post_id, deleted_at, id ASC)`；`MonthlyStats` 改用 `created_at` 半开区间使索引可用于范围扫描。
+- **FTS5 全文检索**：`posts_fts` 与 `posts_ai/ad/au` 触发器同步标题、正文与软删除状态；`scopeKeyword` 对纯 ASCII 长词走 `MATCH`，中文与含标点关键词回退转义 LIKE。
+- **软删除生命周期**：`PurgeExpiredDeleted` 按保留期物理清除过期软删除文章、评论与用户（跳过计数钩子、先子后父以遵守 `RESTRICT`）；`SoftDeleteUser` 拒绝仍有未删除文章的用户，避免孤儿作者；`RestorePost` 递增 `version` 防止 ABA。
+- **迁移可靠性**：`BEGIN IMMEDIATE` 写锁、checksum 校验、支持字符串/注释/触发器体的 SQL 拆分器。
+
 ### 领域错误
 
-`ErrUserNotFound`、`ErrPostNotFound`、`ErrCommentNotFound`、`ErrNoPosts`、`ErrInvalidPage`、`ErrInvalidPostEdit`、`ErrVersionConflict`、`ErrInvalidTagName` 由 `model.go` 定义，业务层用 `%w` 包装底层错误，调用方用 `errors.Is` 判断。
+`ErrUserNotFound`、`ErrPostNotFound`、`ErrCommentNotFound`、`ErrNoPosts`、`ErrInvalidPage`、`ErrInvalidPostEdit`、`ErrInvalidComment`、`ErrVersionConflict`、`ErrInvalidTagName`、`ErrUserHasPosts`、`ErrInvalidRetention` 由 `model.go` 定义，业务层用 `%w` 包装底层错误，调用方用 `errors.Is` 判断。
