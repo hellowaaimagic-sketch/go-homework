@@ -1,3 +1,5 @@
+// env.go 从当前目录逐级向上查找并加载 .env，
+// 让 dbsrv 和 server 在不同工作目录下运行时共用同一份配置。
 package cloudsqlite
 
 import (

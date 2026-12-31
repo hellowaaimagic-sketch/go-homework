@@ -1,3 +1,5 @@
+// client.go 定义客户端与服务端共用的传输协议：带类型的 JSON 值、请求/响应结构、
+// 4 字节长度前缀的帧读写，以及客户端的 DSN 解析和 roundTrip 请求收发。
 package cloudsqlite
 
 import (
@@ -10,8 +12,6 @@ import (
 	"net/url"
 	"strconv"
 	"time"
-
-	"database/sql"
 )
 
 // value 带类型的 JSON 值，避免整数、浮点、字节串在网络传输中丢失类型
@@ -142,93 +142,4 @@ func roundTrip(conn net.Conn, req request) (response, error) {
 		return res, fmt.Errorf("%s", res.Error)
 	}
 	return res, nil
-}
-
-// HandleConn 在"数据库服务器"上处理一个客户端连接
-func HandleConn(conn net.Conn, db *sql.DB, token string) {
-	defer conn.Close()
-	for {
-		buf, err := readFrame(conn)
-		if err != nil {
-			return
-		}
-		var req request
-		if err := json.Unmarshal(buf, &req); err != nil {
-			_ = writeFrame(conn, mustJSON(response{Error: err.Error()}))
-			return
-		}
-		if token != "" && req.Token != token {
-			_ = writeFrame(conn, mustJSON(response{Error: "unauthorized"}))
-			return
-		}
-		res := serveRequest(db, req)
-		if err := writeFrame(conn, mustJSON(res)); err != nil {
-			return
-		}
-	}
-}
-
-func serveRequest(db *sql.DB, req request) response {
-	args := make([]interface{}, len(req.Args))
-	for i, a := range req.Args {
-		v, err := decodeValue(a)
-		if err != nil {
-			return response{Error: err.Error()}
-		}
-		args[i] = v
-	}
-
-	if req.Mode == "query" {
-		rows, err := db.Query(req.SQL, args...)
-		if err != nil {
-			return response{Error: err.Error()}
-		}
-		defer rows.Close()
-		cols, err := rows.Columns()
-		if err != nil {
-			return response{Error: err.Error()}
-		}
-		res := response{Columns: cols}
-		for rows.Next() {
-			raw := make([]interface{}, len(cols))
-			ptrs := make([]interface{}, len(cols))
-			for i := range raw {
-				ptrs[i] = &raw[i]
-			}
-			if err := rows.Scan(ptrs...); err != nil {
-				return response{Error: err.Error()}
-			}
-			row := make([]value, len(cols))
-			for i, v := range raw {
-				ev, err := encodeValue(v)
-				if err != nil {
-					return response{Error: err.Error()}
-				}
-				row[i] = ev
-			}
-			res.Rows = append(res.Rows, row)
-		}
-		if err := rows.Err(); err != nil {
-			return response{Error: err.Error()}
-		}
-		return res
-	}
-
-	r, err := db.Exec(req.SQL, args...)
-	if err != nil {
-		return response{Error: err.Error()}
-	}
-	res := response{}
-	if res.RowsAffected, err = r.RowsAffected(); err != nil {
-		return response{Error: err.Error()}
-	}
-	if res.LastInsertID, err = r.LastInsertId(); err != nil {
-		return response{Error: err.Error()}
-	}
-	return res
-}
-
-func mustJSON(v response) []byte {
-	b, _ := json.Marshal(v)
-	return b
 }
