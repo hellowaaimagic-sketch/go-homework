@@ -27,7 +27,7 @@ go test -race -v ./...
 - `User`：`ID`、`Name`、`PostCount`、`CreatedAt`、`UpdatedAt`、`DeletedAt`，以及 `Posts`
 - `Post`：`ID`、`Title`、`Content`、`UserID`、`CommentStatus`（默认「无评论」）、`CommentCount`、`CreatedAt`、`UpdatedAt`、`DeletedAt`，以及 `Comments`
 - `Comment`：`ID`、`Content`、`PostID`、`CreatedAt`、`UpdatedAt`、`DeletedAt`
-- 外键、非空约束、索引与 `ON DELETE RESTRICT` 由 [migrations/001_init.sql](migrations/001_init.sql) 定义，并与模型标签保持一致；禁止数据库级联删除是为了不让钩子被绕过。
+- 外键、非空约束、索引与 `ON DELETE RESTRICT` 由 [migrations/001_init.sql](migrations/001_init.sql) 定义，模型只声明字段与关联；禁止数据库级联删除是为了不让钩子被绕过。
 
 `Migrate` 执行版本化 SQL 迁移并记录在 `schema_migrations`，幂等且可重复调用；`Rollback` 逐版回滚最近一个版本。迁移在 `BEGIN IMMEDIATE` 写锁事务内执行并记录脚本 checksum，防止多进程并发迁移与篡改已发布迁移。`OpenDB(dsn)` 保持单连接并强制打开 SQLite 的 `foreign_keys(1)` 与 `busy_timeout(5000)`；生产文件库可用 `OpenDBWithOptions(dsn, PoolOptions{MaxOpenConns: 4, WAL: true})` 开启 WAL 与连接池调优。
 
@@ -53,7 +53,7 @@ go test -race -v ./...
 | 文章局部编辑、发布/撤回 | `service.go` 的 `EditPost`、`PublishPost`；`repository.go` 的 `UpdatePostFields` | `Updates`、`Select`、Scopes、显式乐观锁 |
 | 编辑页全量替换（允许清空正文） | `ReplacePostContent`、`SavePost` | `Save` 更新含零值、`Omit` 保护关联 |
 | 前台文章列表 | `ListPublicPosts`、`SearchPosts`、`scopeKeyword` / `scopeWrittenBetween` / `scopeTag` / `scopePage` | `LIKE`、`BETWEEN`、`Scopes`、自定义预加载、分页 |
-| 文章标签 | `Tag` 与 `Post` 多对多、`migrations/002_tags.sql`、`CreatePostWithTags`、`SetPostTags` 等 | Many to Many、`uniqueIndex`、`FullSaveAssociations`、Association API（Replace/Append/Delete/Clear/Count/Find） |
+| 文章标签 | `Tag` 与 `Post` 多对多、`migrations/002_tags.sql`、`CreatePostWithTags`、`SetPostTags` 等 | Many to Many、`FullSaveAssociations`、Association API（Replace/Append/Delete/Clear/Count/Find） |
 | 后台并发编辑保护 | `Post.Version` + `WHERE version = ?` + `version + 1`，冲突返回 `ErrVersionConflict` | 乐观锁、`RowsAffected` 冲突检测 |
 | 回收站 | `ListDeletedPosts`、`RestorePost` | `Unscoped()` 查询与恢复、与删除钩子对称补回计数 |
 | 月度发文统计 | `MonthlyStats` | `Joins` + `Group` + `Scan` 聚合、`COUNT(DISTINCT)` |

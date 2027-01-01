@@ -34,49 +34,50 @@ const (
 	postUserIDKey    = "post_user_id"
 )
 
+// 建表、索引、非空与外键约束统一由 migrations/*.sql 定义，模型标签只保留运行期语义。
 type User struct {
-	ID        uint   `gorm:"primaryKey"`
-	Name      string `gorm:"not null"`
-	PostCount int    `gorm:"not null;default:0"`
+	ID        uint `gorm:"primaryKey"`
+	Name      string
+	PostCount int
 	CreatedAt time.Time
 	UpdatedAt time.Time
-	DeletedAt gorm.DeletedAt `gorm:"index"`
-	Posts     []Post         `gorm:"foreignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:RESTRICT"`
+	DeletedAt gorm.DeletedAt
+	Posts     []Post `gorm:"foreignKey:UserID"`
 }
 
 type Post struct {
-	ID            uint   `gorm:"primaryKey"`
-	Title         string `gorm:"not null"`
+	ID            uint `gorm:"primaryKey"`
+	Title         string
 	Content       string
-	UserID        uint   `gorm:"not null;index"`
-	CommentStatus string `gorm:"default:无评论;not null"`
-	CommentCount  int    `gorm:"not null;default:0"`
-	Published     bool   `gorm:"not null;default:0"`
+	UserID        uint
+	CommentStatus string `gorm:"default:无评论"`
+	CommentCount  int
+	Published     bool
 	// GORM 没有内置 gorm:"version" 乐观锁；版本比对与递增由 UpdatePostFields 显式完成。
-	Version   int `gorm:"not null;default:0"`
+	Version   int
 	CreatedAt time.Time
 	UpdatedAt time.Time
-	DeletedAt gorm.DeletedAt `gorm:"index"`
-	Comments  []Comment      `gorm:"foreignKey:PostID;constraint:OnUpdate:CASCADE,OnDelete:RESTRICT"`
-	Tags      []Tag          `gorm:"many2many:post_tags;constraint:OnUpdate:CASCADE,OnDelete:CASCADE"`
+	DeletedAt gorm.DeletedAt
+	Comments  []Comment `gorm:"foreignKey:PostID"`
+	Tags      []Tag     `gorm:"many2many:post_tags"`
 }
 
 type Comment struct {
 	ID        uint `gorm:"primaryKey"`
 	Content   string
-	PostID    uint `gorm:"not null;index"`
+	PostID    uint
 	CreatedAt time.Time
 	UpdatedAt time.Time
-	DeletedAt gorm.DeletedAt `gorm:"index"`
+	DeletedAt gorm.DeletedAt
 }
 
 // Tag 与 Post 是多对多关系，通过 post_tags 中间表关联；name 唯一用于后台按名复用标签。
 type Tag struct {
-	ID        uint      `gorm:"primaryKey"`
-	Name      string    `gorm:"size:32;not null;uniqueIndex"`
-	CreatedAt time.Time `gorm:"autoCreateTime"`
-	UpdatedAt time.Time `gorm:"autoUpdateTime"`
-	Posts     []Post    `gorm:"many2many:post_tags"`
+	ID        uint `gorm:"primaryKey"`
+	Name      string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	Posts     []Post `gorm:"many2many:post_tags"`
 }
 
 // AfterCreate 用表达式自增作者文章数，避免读改写丢掉并发增量；没有匹配作者时返回错误回滚文章创建。

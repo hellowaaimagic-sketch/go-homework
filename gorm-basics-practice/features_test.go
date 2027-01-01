@@ -144,7 +144,7 @@ func TestCreatePostWithTagsAndAssociationAPI(t *testing.T) {
 	if count, err := svc.CountPostTags(ctx, post.ID); err != nil || count != 0 {
 		t.Fatalf("after clear: got %d err %v, want 0", count, err)
 	}
-	// uniqueIndex 保证同名标签在库里只有一条。
+	// tags.name 的唯一索引保证同名标签在库里只有一条。
 	var tagCount int64
 	if err := db.Model(&Tag{}).Count(&tagCount).Error; err != nil {
 		t.Fatal(err)

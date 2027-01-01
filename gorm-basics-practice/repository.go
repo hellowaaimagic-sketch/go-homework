@@ -147,7 +147,7 @@ func (r *repository) CreatePost(ctx context.Context, post *Post) error {
 }
 
 // CreatePostWithTags 用 FullSaveAssociations 在一次 Create 中保存文章及其标签；
-// 已有主键的标签由 GORM 走 upsert，避免重新插入触发 uniqueIndex 冲突。
+// 已有主键的标签由 GORM 走 upsert，避免重新插入触发唯一索引冲突。
 func (r *repository) CreatePostWithTags(ctx context.Context, post *Post) error {
 	return r.db.WithContext(ctx).
 		Session(&gorm.Session{FullSaveAssociations: true}).
