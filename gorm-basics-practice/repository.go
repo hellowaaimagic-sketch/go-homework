@@ -33,7 +33,7 @@ type MonthlyStat struct {
 	CommentCount int64  `gorm:"column:comment_count"`
 }
 
-// postStore 是 service 层依赖的存储抽象，By 方法均接收 context 以便超时与取消。
+// postStore 是 service 层依赖的存储抽象，接口方法均接收 context 以便超时与取消。
 type postStore interface {
 	WithTx(ctx context.Context, fn func(postStore) error) error
 	FindUser(ctx context.Context, id uint) (User, error)

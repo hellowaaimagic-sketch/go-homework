@@ -12,6 +12,20 @@ go test -race -v ./...
 
 推送到 GitHub 后，`.github/workflows/grading.yml` 会扫描各目录下的 `go.mod` 并运行测试。测试使用内存 SQLite，不需要单独准备数据库。
 
+## 部署与数据库迁移
+
+`cmd/migrate` 是独立的迁移命令，SQL 脚本已通过 `//go:embed` 编入二进制，部署时只需该二进制与服务器本地的 SQLite 文件。
+
+```bash
+./scripts/migrate.sh build dist/migrate                   # 交叉编译 linux/amd64 迁移二进制
+DB_DSN=/var/lib/blog/app.db ./migrate                     # 服务器上执行尚未应用的迁移
+DB_DSN=/var/lib/blog/app.db ./migrate down                # 回滚最近一个版本
+```
+
+`scripts/migrate.sh` 封装了上述操作：不传 `DB_DSN` 直接 `go run`，本地库在执行前会自动留一份 `.bak.<时间戳>` 备份；服务器若已有 `./migrate` 二进制则优先使用它。
+
+迁移幂等且带写锁与 checksum 校验，可在服务启动前重复执行；已发布的迁移脚本不可修改，新变更追加 `NNN_*.sql` 与 `NNN_*.down.sql` 后重新编译。
+
 ## 题目与代码
 
 | 题目 | 代码 |
